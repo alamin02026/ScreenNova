@@ -1,0 +1,52 @@
+name: Build ScreenNova Windows EXE
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract Project ZIP
+        shell: pwsh
+        run: |
+          Expand-Archive -Path "ScreenNova-GitHub-Project.zip" -DestinationPath "work" -Force
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore NuGet packages
+        run: dotnet restore work/src/ScreenNova.csproj
+
+      - name: Build ScreenNova (Win7/8/10/11 Portable)
+        run: dotnet build work/src/ScreenNova.csproj -c Release -p:DebugType=none -p:DebugSymbols=false -o release/ScreenNova
+
+      - name: Bundle guides
+        shell: pwsh
+        run: |
+          if (Test-Path "work/README.md") {
+            Copy-Item "work/README.md" "release/ScreenNova/README.md"
+          }
+          if (Test-Path "work/FFMPEG_WIN7_GUIDE.txt") {
+            Copy-Item "work/FFMPEG_WIN7_GUIDE.txt" "release/ScreenNova/FFMPEG_WIN7_GUIDE.txt"
+          }
+
+      - name: Package Portable ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "release/ScreenNova/*" -DestinationPath "ScreenNova-Windows-Portable.zip" -Force
+
+      - name: Upload Windows EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScreenNova-Windows-Portable
+          path: ScreenNova-Windows-Portable.zip
+          retention-days: 30
