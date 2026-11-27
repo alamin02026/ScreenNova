@@ -1,9 +1,12 @@
-name: Build ScreenNova Windows EXE
+name: Build ScreenNova Direct Installer
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-windows:
@@ -23,30 +26,113 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Restore NuGet packages
-        run: dotnet restore work/src/ScreenNova.csproj
+      - name: Restore and Build ScreenNova
+        run: |
+          dotnet restore work/src/ScreenNova.csproj
+          dotnet build work/src/ScreenNova.csproj -c Release -p:DebugType=none -p:DebugSymbols=false -o release/ScreenNova
 
-      - name: Build ScreenNova (Win7/8/10/11 Portable)
-        run: dotnet build work/src/ScreenNova.csproj -c Release -p:DebugType=none -p:DebugSymbols=false -o release/ScreenNova
-
-      - name: Bundle guides
+      - name: Auto-Download Windows 7 Compatible FFmpeg
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
-          if (Test-Path "work/README.md") {
-            Copy-Item "work/README.md" "release/ScreenNova/README.md"
-          }
-          if (Test-Path "work/FFMPEG_WIN7_GUIDE.txt") {
-            Copy-Item "work/FFMPEG_WIN7_GUIDE.txt" "release/ScreenNova/FFMPEG_WIN7_GUIDE.txt"
+          $ProgressPreference = 'SilentlyContinue'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $ffmpegDest = "release/ScreenNova/ffmpeg.exe"
+          $downloaded = $false
+
+          $urls = @(
+            "https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v4.4.1/ffmpeg-4.4.1-win-32.zip",
+            "https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v4.2.1/ffmpeg-4.2.1-win-32.zip"
+          )
+
+          foreach ($u in $urls) {
+            try {
+              Write-Host "Trying $u"
+              Invoke-WebRequest -Uri $u -OutFile "ffmpeg_win7.zip" -UseBasicParsing
+              if ((Test-Path "ffmpeg_win7.zip") -and ((Get-Item "ffmpeg_win7.zip").Length -gt 1000000)) {
+                $downloaded = $true
+                break
+              }
+            } catch {
+              Write-Host "Skipped $u"
+            }
           }
 
-      - name: Package Portable ZIP
+          if (-not $downloaded) {
+            try {
+              $headers = @{ "User-Agent" = "ScreenNova-Builder"; "Authorization" = "Bearer $env:GH_TOKEN" }
+              $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/ffbinaries/ffbinaries-prebuilt/releases" -Headers $headers
+              foreach ($rel in $releases) {
+                if ($rel.tag_name -like "v4.*") {
+                  $asset = $rel.assets | Where-Object { $_.name -like "*ffmpeg*win-32*.zip" } | Select-Object -First 1
+                  if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -like "*ffmpeg*win-64*.zip" } | Select-Object -First 1 }
+                  if ($asset) {
+                    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "ffmpeg_win7.zip" -UseBasicParsing
+                    $downloaded = $true
+                    break
+                  }
+                }
+              }
+            } catch {}
+          }
+
+          if (-not $downloaded) {
+            Write-Error "Could not download FFmpeg."
+            exit 1
+          }
+
+          Expand-Archive -Path "ffmpeg_win7.zip" -DestinationPath "ffmpeg_extract" -Force
+          $found = Get-ChildItem -Path "ffmpeg_extract" -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1
+          if (-not $found) {
+            Write-Error "ffmpeg.exe not found inside archive."
+            exit 1
+          }
+          Copy-Item $found.FullName $ffmpegDest -Force
+          Write-Host "FFmpeg bundled successfully!"
+
+      - name: Create Direct EXE Installer (Inno Setup)
         shell: pwsh
         run: |
-          Compress-Archive -Path "release/ScreenNova/*" -DestinationPath "ScreenNova-Windows-Portable.zip" -Force
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
 
-      - name: Upload Windows EXE Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ScreenNova-Windows-Portable
-          path: ScreenNova-Windows-Portable.zip
-          retention-days: 30
+          $issLines = @(
+            '[Setup]',
+            'AppName=ScreenNova',
+            'AppVersion=1.0',
+            'AppPublisher=Al Amin (Black Hunter)',
+            'DefaultDirName={localappdata}\ScreenNova',
+            'DefaultGroupName=ScreenNova',
+            'OutputDir=.',
+            'OutputBaseFilename=ScreenNova_Setup',
+            'Compression=lzma2',
+            'SolidCompression=yes',
+            'PrivilegesRequired=lowest',
+            'DisableProgramGroupPage=yes',
+            '',
+            '[Files]',
+            'Source: "release\ScreenNova\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs',
+            '',
+            '[Icons]',
+            'Name: "{autoprograms}\ScreenNova"; Filename: "{app}\ScreenNova.exe"',
+            'Name: "{autodesktop}\ScreenNova"; Filename: "{app}\ScreenNova.exe"',
+            '',
+            '[Run]',
+            'Filename: "{app}\ScreenNova.exe"; Description: "Launch ScreenNova Now"; Flags: nowait postinstall skipifsilent'
+          )
+
+          Set-Content -Path "installer.iss" -Value ($issLines -join "`r`n") -Encoding UTF8
+          & $iscc "installer.iss"
+
+      - name: Publish Direct EXE to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "v1.0.${{ github.run_number }}"
+          gh release create $tag "ScreenNova_Setup.exe" --title "ScreenNova $tag (Direct Installer)" --notes "Direct Windows 7/8/10/11 Installer with built-in FFmpeg. Download ScreenNova_Setup.exe and double-click to install."
